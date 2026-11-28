@@ -22,7 +22,7 @@
 # 一、顶部统一配置区
 # ============================================================
 
-VERSION="1.0.2"
+VERSION="1.1.0"
 
 # GitHub Raw 脚本更新地址
 SCRIPT_URL="https://raw.githubusercontent.com/kystor/tuic-hy2-node.js-python/refs/heads/main/vl.sh"
@@ -61,8 +61,9 @@ SERVICE_NAME="vless"
 # systemd 服务文件
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 
-# 监听端口
-LISTEN_PORT="443"
+# 默认节点端口（每个节点可单独设置）
+DEFAULT_LISTEN_PORT="443"
+CF_PORTS=(443 2053 2083 2087 2096 8443)
 
 # sing-box 官方 GitHub API
 GITHUB_API="https://api.github.com/repos/SagerNet/sing-box/releases/latest"
@@ -349,6 +350,44 @@ generate_uuid() {
     cat /proc/sys/kernel/random/uuid
 }
 
+# 兼容旧数据库：UUID|名称 自动升级为 UUID|名称|443。
+normalize_node_database() {
+    [[ -f "$NODE_FILE" ]] || return 0
+    local tmp="${NODE_FILE}.normalize"
+    : > "$tmp"
+    while IFS='|' read -r uuid name port extra; do
+        [[ -z "$uuid" ]] && continue
+        port="${port:-443}"
+        if [[ -n "$extra" || ! " ${CF_PORTS[*]} " =~ " ${port} " ]]; then
+            err "节点数据库存在无效端口记录：${uuid}"
+            rm -f "$tmp"
+            return 1
+        fi
+        printf '%s|%s|%s\n' "$uuid" "$name" "$port" >> "$tmp"
+    done < "$NODE_FILE"
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$NODE_FILE"
+}
+
+choose_cf_port() {
+    echo
+    echo "请选择此节点使用的 Cloudflare HTTPS 端口："
+    local i=1 port
+    for port in "${CF_PORTS[@]}"; do
+        echo " ${i}. ${port}"
+        i=$((i + 1))
+    done
+    while true; do
+        read -rp "请输入端口编号 [默认 443]：" choice
+        [[ -z "$choice" ]] && { REPLY_PORT=443; return 0; }
+        if [[ "$choice" =~ ^[1-6]$ ]]; then
+            REPLY_PORT="${CF_PORTS[$((choice - 1))]}"
+            return 0
+        fi
+        err "选择无效，请输入 1-6。"
+    done
+}
+
 # 创建节点。
 
 add_node() {
@@ -367,25 +406,40 @@ add_node() {
     node_name="${node_name//$'\n'/}"
     node_name="${node_name//$'\r'/}"
 
+    choose_cf_port
+    local node_port="$REPLY_PORT"
+
+    if grep -Fq "|${node_port}" "$NODE_FILE"; then
+        err "端口 ${node_port} 已分配给其他节点。"
+        return 1
+    fi
+    if ! check_port "$node_port"; then
+        err "TCP ${node_port} 已被其他程序占用。"
+        show_port_process "$node_port"
+        return 1
+    fi
+
     local uuid
     uuid=$(generate_uuid)
 
-    echo "${uuid}|${node_name}" >> "$NODE_FILE"
+    echo "${uuid}|${node_name}|${node_port}" >> "$NODE_FILE"
 
     chmod 600 "$NODE_FILE"
 
     if ! generate_config; then
         err "配置生成失败，正在撤销本次节点添加。"
 
-        sed -i "\|^${uuid}|d" "$NODE_FILE"
-
+        local rollback_file="${TEMP_DIR}/nodes.add-rollback"
+        grep -Fvx "${uuid}|${node_name}|${node_port}" "$NODE_FILE" > "$rollback_file" || true
+        mv -f "$rollback_file" "$NODE_FILE"
+        chmod 600 "$NODE_FILE"
         return 1
     fi
 
     if ! restart_service; then
         warn "新节点导致服务启动失败，正在回滚节点数据库和配置。"
         local rollback_file="${TEMP_DIR}/nodes.rollback"
-        grep -Fvx "${uuid}|${node_name}" "$NODE_FILE" > "$rollback_file" || true
+        grep -Fvx "${uuid}|${node_name}|${node_port}" "$NODE_FILE" > "$rollback_file" || true
         mv -f "$rollback_file" "$NODE_FILE"
         chmod 600 "$NODE_FILE"
         generate_config >/dev/null 2>&1 || true
@@ -396,8 +450,9 @@ add_node() {
 
     echo "名称：${node_name}"
     echo "UUID：${uuid}"
+    echo "Cloudflare 端口：${node_port}"
 
-    show_node_link "$uuid" "$node_name"
+    show_node_link "$uuid" "$node_name" "$node_port"
 }
 
 # 查看节点。
@@ -413,8 +468,9 @@ list_nodes() {
 
     local index=0
 
-    while IFS='|' read -r uuid name; do
+    while IFS='|' read -r uuid name port; do
         [[ -z "$uuid" ]] && continue
+        port="${port:-443}"
 
         index=$((index + 1))
 
@@ -422,6 +478,7 @@ list_nodes() {
         echo "编号：${index}"
         echo "名称：${name}"
         echo "UUID：${uuid}"
+        echo "Cloudflare 端口：${port}"
 
     done < "$NODE_FILE"
 
@@ -451,8 +508,9 @@ delete_node() {
 
     : > "$temp_file"
 
-    while IFS='|' read -r uuid name; do
+    while IFS='|' read -r uuid name port; do
         [[ -z "$uuid" ]] && continue
+        port="${port:-443}"
 
         index=$((index + 1))
 
@@ -461,7 +519,7 @@ delete_node() {
             continue
         fi
 
-        echo "${uuid}|${name}" >> "$temp_file"
+        echo "${uuid}|${name}|${port}" >> "$temp_file"
 
     done < "$NODE_FILE"
 
@@ -496,6 +554,76 @@ delete_node() {
 
     rm -f "${TEMP_DIR}/nodes.before-delete"
     success "节点删除完成。"
+}
+
+
+# 修改单个节点的 CDN 端口；配置或服务启动失败时自动回滚。
+change_node_port() {
+    list_nodes || return 1
+    echo
+    read -rp "请输入要修改端口的节点编号：" number
+    if ! [[ "$number" =~ ^[0-9]+$ ]] || [[ "$number" -lt 1 ]]; then
+        err "编号无效。"
+        return 1
+    fi
+    local index=0 uuid name old_port found=0
+    while IFS='|' read -r uuid name old_port; do
+        [[ -z "$uuid" ]] && continue
+        old_port="${old_port:-443}"
+        index=$((index + 1))
+        if [[ "$index" -eq "$number" ]]; then found=1; break; fi
+    done < "$NODE_FILE"
+    [[ "$found" -eq 1 ]] || { err "没有找到对应节点。"; return 1; }
+
+    choose_cf_port
+    local selected_port="$REPLY_PORT"
+    [[ "$selected_port" == "$old_port" ]] && { info "节点端口没有变化。"; return 0; }
+    if grep -Fq "|${selected_port}" "$NODE_FILE"; then
+        err "端口 ${selected_port} 已被其他节点使用。"
+        return 1
+    fi
+    if ! check_port "$selected_port"; then
+        err "TCP ${selected_port} 已被其他程序占用。"
+        show_port_process "$selected_port"
+        return 1
+    fi
+
+    local backup="${TEMP_DIR}/nodes.port-backup"
+    cp -f "$NODE_FILE" "$backup"
+    python3 - "$NODE_FILE" "$number" "$selected_port" <<'PYPORT'
+import sys
+path, wanted, new_port = sys.argv[1:]
+wanted = int(wanted)
+rows, index = [], 0
+with open(path, encoding="utf-8") as f:
+    for line in f:
+        line = line.rstrip("\r\n")
+        if not line:
+            continue
+        parts = line.split("|")
+        if len(parts) == 2:
+            parts.append("443")
+        index += 1
+        if index == wanted:
+            parts[2] = new_port
+        rows.append("|".join(parts))
+with open(path, "w", encoding="utf-8") as f:
+    f.write("\n".join(rows) + ("\n" if rows else ""))
+PYPORT
+    chmod 600 "$NODE_FILE"
+
+    if ! generate_config || ! restart_service; then
+        warn "端口修改未能成功应用，正在回滚。"
+        cp -f "$backup" "$NODE_FILE"
+        chmod 600 "$NODE_FILE"
+        generate_config >/dev/null 2>&1 || true
+        restart_service >/dev/null 2>&1 || true
+        rm -f "$backup"
+        return 1
+    fi
+    rm -f "$backup"
+    success "节点端口已从 ${old_port} 修改为 ${selected_port}。"
+    show_node_link "$uuid" "$name" "$selected_port"
 }
 
 
@@ -829,56 +957,61 @@ generate_config() {
         "$WS_PATH" \
         <<'PY'
 import json
-import os
 import sys
 import uuid
 
 node_file, config_file, cert_file, key_file, ws_path = sys.argv[1:6]
-users = []
-seen = set()
+allowed_ports = {443, 2053, 2083, 2087, 2096, 8443}
+seen_uuids, seen_ports, inbounds = set(), set(), []
 
 with open(node_file, "r", encoding="utf-8") as f:
     for line_no, line in enumerate(f, 1):
         line = line.rstrip("\r\n")
-        if not line or "|" not in line:
+        if not line:
             continue
-
-        user_uuid, name = line.split("|", 1)
+        parts = line.split("|")
+        if len(parts) == 2:
+            user_uuid, name = parts
+            port = "443"
+        elif len(parts) == 3:
+            user_uuid, name, port = parts
+        else:
+            print("节点数据库第 {} 行格式错误。".format(line_no))
+            sys.exit(1)
         try:
             parsed = str(uuid.UUID(user_uuid))
-        except ValueError:
-            print("节点数据库第 {} 行 UUID 无效：{}".format(line_no, user_uuid))
+            port_num = int(port)
+        except (ValueError, AttributeError):
+            print("节点数据库第 {} 行 UUID 或端口无效。".format(line_no))
             sys.exit(1)
-
-        if parsed in seen:
+        if port_num not in allowed_ports:
+            print("节点数据库第 {} 行端口不受支持：{}".format(line_no, port))
+            sys.exit(1)
+        if parsed in seen_uuids:
             print("节点数据库存在重复 UUID：{}".format(parsed))
             sys.exit(1)
-        seen.add(parsed)
+        if port_num in seen_ports:
+            print("多个节点不能重复使用 TCP 端口：{}".format(port_num))
+            sys.exit(1)
+        seen_uuids.add(parsed)
+        seen_ports.add(port_num)
+        inbounds.append({
+            "type": "vless",
+            "tag": "vless-in-{}".format(port_num),
+            "listen": "::",
+            "listen_port": port_num,
+            "users": [{"name": name, "uuid": parsed}],
+            "tls": {"enabled": True, "certificate_path": cert_file, "key_path": key_file},
+            "transport": {"type": "ws", "path": ws_path}
+        })
 
-        users.append({"name": name, "uuid": parsed})
-
-if not users:
+if not inbounds:
     print("节点数据库中没有有效节点。")
     sys.exit(1)
 
 config = {
     "log": {"level": "info", "timestamp": True},
-    "inbounds": [{
-        "type": "vless",
-        "tag": "vless-in",
-        "listen": "::",
-        "listen_port": 443,
-        "users": users,
-        "tls": {
-            "enabled": True,
-            "certificate_path": cert_file,
-            "key_path": key_file
-        },
-        "transport": {
-            "type": "ws",
-            "path": ws_path
-        }
-    }],
+    "inbounds": inbounds,
     "outbounds": [
         {"type": "direct", "tag": "direct"},
         {"type": "block", "tag": "block"}
@@ -1003,6 +1136,7 @@ service_status() {
 show_node_link() {
     local uuid="$1"
     local name="$2"
+    local node_port="${3:-443}"
 
     local link
 
@@ -1029,7 +1163,7 @@ print(quote(sys.argv[1], safe=""))
 PY
 )
 
-    link="vless://${uuid}@${DOMAIN}:${LISTEN_PORT}?encryption=none&security=tls&sni=${DOMAIN}&type=ws&host=${DOMAIN}&path=${encoded_path}#${encoded_name}"
+    link="vless://${uuid}@${DOMAIN}:${node_port}?encryption=none&security=tls&sni=${DOMAIN}&type=ws&host=${DOMAIN}&path=${encoded_path}#${encoded_name}"
 
     echo
     echo "==================== VLESS 节点链接 ===================="
@@ -1045,10 +1179,11 @@ show_all_links() {
         return 1
     fi
 
-    while IFS='|' read -r uuid name; do
+    while IFS='|' read -r uuid name port; do
         [[ -z "$uuid" ]] && continue
+        port="${port:-443}"
 
-        show_node_link "$uuid" "$name"
+        show_node_link "$uuid" "$name" "$port"
 
     done < "$NODE_FILE"
 }
@@ -1060,47 +1195,49 @@ show_all_links() {
 
 update_script() {
     info "正在下载最新管理脚本..."
-
-    if [[ -z "$SCRIPT_URL" ]]; then
-        err "SCRIPT_URL 未配置。"
-        return 1
-    fi
-
+    [[ -n "$SCRIPT_URL" ]] || { err "SCRIPT_URL 未配置。"; return 1; }
+    local target="${BASE_DIR}/vl.sh"
     local new_file="${TEMP_DIR}/vl.sh.new"
+    local backup="${TEMP_DIR}/vl.sh.rollback"
+    local db_backup="${TEMP_DIR}/nodes.db.rollback"
 
-    if ! curl -fL "$SCRIPT_URL" -o "$new_file"; then
-        err "脚本下载失败。"
+    if ! curl -fL --retry 2 --connect-timeout 15 "$SCRIPT_URL" -o "$new_file"; then
+        err "脚本下载失败，旧版本保持不变。"
+        rm -f "$new_file"
+        return 1
+    fi
+    if [[ ! -s "$new_file" ]] || ! bash -n "$new_file"; then
+        err "新脚本为空或语法检查失败，取消更新。"
+        rm -f "$new_file"
+        return 1
+    fi
+    if ! grep -q '^VERSION=' "$new_file"; then
+        err "下载文件缺少版本信息，取消更新。"
         rm -f "$new_file"
         return 1
     fi
 
-    # 先检查 Bash 语法。
-    # 检查失败不会覆盖现有脚本。
-
-    if ! bash -n "$new_file"; then
-        err "新脚本语法检查失败，取消更新。"
-        rm -f "$new_file"
+    mkdir -p "$BASE_DIR" "$TEMP_DIR"
+    if [[ -f "$target" ]]; then
+        cp -f "$target" "$backup" || { err "无法备份旧脚本。"; rm -f "$new_file"; return 1; }
+    else
+        : > "$backup"
+    fi
+    if ! install -m 755 "$new_file" "${target}.new"; then
+        err "新脚本临时安装失败。"
+        rm -f "$new_file" "${target}.new"
         return 1
     fi
-
-    # 备份当前脚本。
-
-    if [[ -f "${BASE_DIR}/vl.sh" ]]; then
-        cp -f "${BASE_DIR}/vl.sh" "${BASE_DIR}/vl.sh.bak"
-    fi
-
-    install -m 755 "$new_file" "${BASE_DIR}/vl.sh"
-
-    ln -sf "${BASE_DIR}/vl.sh" "$SHORTCUT"
-
+    mv -f "${target}.new" "$target" || {
+        err "替换脚本失败，旧版本保持不变。"
+        rm -f "$new_file"
+        return 1
+    }
+    ln -sf "$target" "$SHORTCUT"
     rm -f "$new_file"
-
-    success "管理脚本更新完成。"
-
-    echo
-    info "正在重新启动管理菜单..."
-
-    exec bash "${BASE_DIR}/vl.sh"
+    success "新脚本已通过下载和语法检查。"
+    info "正在切换到新版脚本菜单..."
+    exec bash "$target" --post-update "$backup" "$db_backup"
 }
 
 
@@ -1163,9 +1300,9 @@ install_all() {
     init_node_database
 
     # 先检查服务端口，避免端口冲突时已经改写域名设置或申请证书。
-    if ! check_port "$LISTEN_PORT"; then
-        err "TCP ${LISTEN_PORT} 已经被其他程序占用。"
-        show_port_process "$LISTEN_PORT"
+    if ! check_port "$DEFAULT_LISTEN_PORT"; then
+        err "默认 TCP ${DEFAULT_LISTEN_PORT} 已经被其他程序占用。"
+        show_port_process "$DEFAULT_LISTEN_PORT"
         return 1
     fi
 
@@ -1185,7 +1322,7 @@ install_all() {
     local uuid
     uuid=$(generate_uuid)
 
-    echo "${uuid}|default" >> "$NODE_FILE"
+    echo "${uuid}|default|${DEFAULT_LISTEN_PORT}" >> "$NODE_FILE"
     chmod 600 "$NODE_FILE"
 
     if ! generate_config; then
@@ -1202,9 +1339,9 @@ install_all() {
     success "VLESS 安装完成！"
     echo
     echo "域名：${DOMAIN}"
-    echo "端口：${LISTEN_PORT}"
+    echo "默认节点端口：${DEFAULT_LISTEN_PORT}"
     echo "WebSocket 路径：${WS_PATH}"
-    show_node_link "$uuid" "default"
+    show_node_link "$uuid" "default" "$DEFAULT_LISTEN_PORT"
     echo
     info "以后可以使用 vl 命令管理节点。"
     echo
@@ -1309,7 +1446,7 @@ show_menu() {
 
     echo "版本：${VERSION}"
     echo "域名：${DOMAIN}"
-    echo "端口：${LISTEN_PORT}"
+    echo "节点端口：每个节点独立设置"
     echo "WebSocket：${WS_PATH}"
 
     if systemctl is-active --quiet "$SERVICE_NAME"; then
@@ -1323,31 +1460,49 @@ show_menu() {
     echo " 1. 创建 VLESS 节点"
     echo " 2. 查看所有节点及链接"
     echo " 3. 删除 VLESS 节点"
+    echo " 4. 修改指定节点 CDN 端口"
 
     echo
     echo "---------------------- 服务管理 -------------------------"
-    echo " 4. 启动服务"
-    echo " 5. 停止服务"
-    echo " 6. 重启服务"
-    echo " 7. 查看服务状态"
-    echo " 8. 查看运行日志"
+    echo " 5. 启动服务"
+    echo " 6. 停止服务"
+    echo " 7. 重启服务"
+    echo " 8. 查看服务状态"
+    echo " 9. 查看运行日志"
 
     echo
     echo "---------------------- 核心管理 -------------------------"
-    echo " 9. 更新 sing-box 核心"
+    echo "10. 更新 sing-box 核心"
 
     echo
     echo "---------------------- 脚本管理 -------------------------"
-    echo "10. 更新管理脚本"
-    echo "11. 重新申请证书"
-    echo "12. 重新生成配置"
-    echo "13. 卸载脚本"
+    echo "11. 更新管理脚本"
+    echo "12. 重新申请证书"
+    echo "13. 重新生成配置"
+    echo "14. 卸载脚本"
 
     echo
     echo " 0. 退出"
 
     echo
     echo "========================================================="
+}
+
+POST_UPDATE_BACKUP="${2:-}"
+POST_UPDATE_DB_BACKUP="${3:-}"
+
+# 新版脚本启动检查失败时，利用旧版本备份恢复脚本文件和快捷入口。
+rollback_failed_update() {
+    if [[ -n "$POST_UPDATE_BACKUP" && -s "$POST_UPDATE_BACKUP" ]]; then
+        cp -f "$POST_UPDATE_BACKUP" "${BASE_DIR}/vl.sh"
+        chmod 755 "${BASE_DIR}/vl.sh"
+        ln -sf "${BASE_DIR}/vl.sh" "$SHORTCUT"
+        if [[ -n "$POST_UPDATE_DB_BACKUP" && -f "$POST_UPDATE_DB_BACKUP" ]]; then
+            cp -f "$POST_UPDATE_DB_BACKUP" "$NODE_FILE"
+            chmod 600 "$NODE_FILE"
+        fi
+        err "新版脚本初始化失败，已恢复旧版本和原节点数据库。"
+    fi
 }
 
 main() {
@@ -1360,10 +1515,19 @@ main() {
     load_settings
 
     init_node_database
+    normalize_node_database || exit 1
 
     while true; do
 
         show_menu
+
+        # 新版菜单已完成初始化并显示，之后才清理旧脚本备份。
+        if [[ -n "$POST_UPDATE_BACKUP" ]]; then
+            rm -f "$POST_UPDATE_BACKUP" "$POST_UPDATE_DB_BACKUP"
+            POST_UPDATE_BACKUP=""
+            POST_UPDATE_DB_BACKUP=""
+            success "新版脚本已启用，旧脚本及数据库备份已清理。"
+        fi
 
         read -rp "请输入选项：" choice
 
@@ -1385,31 +1549,36 @@ main() {
                 ;;
 
             4)
-                start_service
+                change_node_port
                 pause
                 ;;
 
             5)
-                stop_service
+                start_service
                 pause
                 ;;
 
             6)
-                restart_service
+                stop_service
                 pause
                 ;;
 
             7)
-                service_status
+                restart_service
                 pause
                 ;;
 
             8)
-                journalctl -u "$SERVICE_NAME" -n 80 --no-pager
+                service_status
                 pause
                 ;;
 
             9)
+                journalctl -u "$SERVICE_NAME" -n 80 --no-pager
+                pause
+                ;;
+
+            10)
                 if install_singbox; then
                     if [[ -f "$CONFIG_FILE" ]]; then
                         restart_service
@@ -1418,23 +1587,23 @@ main() {
                 pause
                 ;;
 
-            10)
+            11)
                 update_script
                 ;;
 
-            11)
+            12)
                 renew_certificate
                 pause
                 ;;
 
-            12)
+            13)
                 if generate_config; then
                     restart_service
                 fi
                 pause
                 ;;
 
-            13)
+            14)
                 uninstall_all
                 exit 0
                 ;;
@@ -1468,6 +1637,8 @@ load_settings
 
 init_node_database
 
+normalize_node_database || { rollback_failed_update; exit 1; }
+
 # 如果核心配置文件不存在，则执行首次安装。
 
 if [[ ! -f "$CONFIG_FILE" ]]; then
@@ -1483,6 +1654,7 @@ fi
 if [[ -z "$DOMAIN" || -z "$WS_PATH" ]]; then
     err "域名或 WebSocket 路径缺失。"
     err "请检查：${SETTINGS_FILE}"
+    rollback_failed_update
     exit 1
 fi
 
@@ -1490,6 +1662,7 @@ fi
 
 if ! validate_ws_path; then
     err "WebSocket 路径格式异常。"
+    rollback_failed_update
     exit 1
 fi
 
@@ -1497,6 +1670,7 @@ fi
 
 if ! validate_domain "$DOMAIN"; then
     err "保存的域名格式异常。"
+    rollback_failed_update
     exit 1
 fi
 
