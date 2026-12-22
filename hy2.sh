@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # ============================================================
 # HY2 轻量化多节点管理脚本（增强版）
-# 功能：DIRECT / SOCKS5、多节点、共享认证、开机自启、流量统计及限额
-# 依赖：bash、curl、openssl、systemd、awk、grep、sed；不需要 jq / Python / Docker
-# 支持：Debian / Ubuntu / Rocky / AlmaLinux / CentOS Stream / Fedora
+# 功能：DIRECT / SOCKS5、多节点、共享认证、流量统计及限额
+# 服务管理：优先使用 systemd；无 systemd 的容器使用 PID 文件和后台进程管理
+# 依赖：bash、curl、openssl、awk、grep、sed 及常见基础命令；不需要 jq / Python / Docker
+# 支持：Debian / Ubuntu / Rocky / AlmaLinux / CentOS Stream / Fedora / Alpine（基础依赖安装）
 # ============================================================
 
 set -Eeuo pipefail
@@ -58,37 +59,234 @@ require_root() {
     fi
 }
 
-require_systemd() {
-    if ! command -v systemctl >/dev/null 2>&1; then
-        error "没有检测到 systemctl。本脚本需要使用 systemd 管理节点。"
-        exit 1
-    fi
-    if [[ ! -d /run/systemd/system ]]; then
-        error "当前环境看起来不是由 systemd 启动；请在正常的 VPS 系统中运行。"
-        exit 1
+# 检测当前环境是否真的由 systemd 管理。
+# 容器中即使安装了 systemctl 命令，只要 PID 1 不是 systemd，也不能使用它管理服务。
+HAS_SYSTEMD=no
+
+ detect_service_manager() {
+    if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+        HAS_SYSTEMD=yes
+        info "检测到 systemd，使用原生 systemd 服务管理。"
+    else
+        HAS_SYSTEMD=no
+        warn "未检测到正在运行的 systemd，将使用容器兼容的后台进程管理。"
     fi
 }
 
+# 启动前依赖预检：检查命令是否存在，缺少时通过当前系统包管理器安装。
 install_missing_commands() {
-    local missing=() cmd
-    for cmd in curl openssl awk grep sed; do
+    local required=(curl openssl awk grep sed tr head sort date sleep mktemp chmod cp mv rm mkdir ln readlink install cat touch tail uname)
+    local missing=() cmd packages=() package_manager=""
+    for cmd in "${required[@]}"; do
         command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
     done
-    ((${#missing[@]} == 0)) && return 0
 
-    info "正在安装缺少的依赖：${missing[*]}"
-    if command -v apt-get >/dev/null 2>&1; then
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get update
-        apt-get install -y curl openssl gawk grep sed ca-certificates
-    elif command -v dnf >/dev/null 2>&1; then
-        dnf install -y curl openssl gawk grep sed ca-certificates
-    elif command -v yum >/dev/null 2>&1; then
-        yum install -y curl openssl gawk grep sed ca-certificates
-    else
-        error "无法识别包管理器，请手动安装 curl、openssl、awk、grep、sed。"
-        exit 1
+    if ((${#missing[@]} == 0)); then
+        ok "基础依赖检查通过，所需命令均已安装。"
+        return 0
     fi
+
+    warn "检测到缺少依赖命令：${missing[*]}"
+    if command -v apt-get >/dev/null 2>&1; then
+        package_manager=apt
+        packages=(curl openssl gawk grep sed coreutils findutils diffutils ca-certificates)
+        export DEBIAN_FRONTEND=noninteractive
+        info "正在更新 APT 软件包索引..."
+        apt-get update || { error "apt-get update 失败，请检查软件源和网络。"; return 1; }
+        info "正在自动安装依赖：${packages[*]}"
+        apt-get install -y --no-install-recommends "${packages[@]}" || { error "APT 依赖安装失败。"; return 1; }
+    elif command -v dnf >/dev/null 2>&1; then
+        package_manager=dnf
+        packages=(curl openssl gawk grep sed coreutils findutils diffutils ca-certificates)
+        info "正在通过 DNF 自动安装依赖..."
+        dnf install -y "${packages[@]}" || { error "DNF 依赖安装失败。"; return 1; }
+    elif command -v yum >/dev/null 2>&1; then
+        package_manager=yum
+        packages=(curl openssl gawk grep sed coreutils findutils diffutils ca-certificates)
+        info "正在通过 YUM 自动安装依赖..."
+        yum install -y "${packages[@]}" || { error "YUM 依赖安装失败。"; return 1; }
+    elif command -v apk >/dev/null 2>&1; then
+        package_manager=apk
+        packages=(curl openssl gawk grep sed coreutils findutils diffutils ca-certificates bash)
+        info "正在通过 APK 自动安装依赖..."
+        apk add --no-cache "${packages[@]}" || { error "APK 依赖安装失败。"; return 1; }
+    else
+        error "未找到受支持的包管理器（apt-get/dnf/yum/apk），无法自动安装：${missing[*]}"
+        return 1
+    fi
+
+    # 安装完成后逐项复检，防止包管理器报告成功但命令仍不可用。
+    local still_missing=()
+    for cmd in "${required[@]}"; do
+        command -v "$cmd" >/dev/null 2>&1 || still_missing+=("$cmd")
+    done
+    if ((${#still_missing[@]} > 0)); then
+        error "依赖安装后复检仍未通过，缺少：${still_missing[*]}"
+        return 1
+    fi
+    ok "依赖安装并复检成功（${package_manager}）。"
+}
+
+# -------------------------- 无 systemd 容器服务兼容层 --------------------------
+RUNTIME_DIR="${HY2_HOME}/runtime"
+PID_DIR="${RUNTIME_DIR}/pids"
+ENABLED_DIR="${RUNTIME_DIR}/enabled"
+LOG_DIR="${HY2_HOME}/logs"
+
+unit_to_node_dir() {
+    local unit="$1" node_id
+    unit="${unit##*/}"
+    [[ "$unit" == hy2@*.service ]] || return 1
+    node_id="${unit#hy2@}"
+    node_id="${node_id%.service}"
+    [[ "$node_id" =~ ^node-[0-9]+$ ]] || return 1
+    printf '%s/%s' "$NODES_DIR" "$node_id"
+}
+
+container_pid_file() {
+    local unit="$1" key
+    key="${unit//[^a-zA-Z0-9_.-]/_}"
+    printf '%s/%s.pid' "$PID_DIR" "$key"
+}
+
+container_log_file() {
+    local unit="$1" key
+    key="${unit//[^a-zA-Z0-9_.-]/_}"
+    printf '%s/%s.log' "$LOG_DIR" "$key"
+}
+
+container_service_active() {
+    local unit="$1" pid_file pid
+    pid_file="$(container_pid_file "$unit")"
+    [[ -s "$pid_file" ]] || return 1
+    pid="$(cat "$pid_file" 2>/dev/null || true)"
+    if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; then return 0; fi
+    rm -f "$pid_file"
+    return 1
+}
+
+container_start_node() {
+    local unit="$1" node_dir pid_file log_file pid
+    node_dir="$(unit_to_node_dir "$unit")" || { error "无法识别节点服务：${unit}"; return 1; }
+    [[ -x "$HY2_BIN" ]] || { error "Hysteria 核心不存在或不可执行：${HY2_BIN}"; return 1; }
+    [[ -s "$node_dir/config.yaml" ]] || { error "节点配置不存在：${node_dir}/config.yaml"; return 1; }
+    if container_service_active "$unit"; then return 0; fi
+    mkdir -p "$PID_DIR" "$LOG_DIR"
+    pid_file="$(container_pid_file "$unit")"
+    log_file="$(container_log_file "$unit")"
+    nohup "$HY2_BIN" server --config "$node_dir/config.yaml" >>"$log_file" 2>&1 </dev/null &
+    pid=$!
+    printf '%s\n' "$pid" > "$pid_file"
+    chmod 600 "$pid_file"
+    sleep 1
+    if kill -0 "$pid" 2>/dev/null; then return 0; fi
+    rm -f "$pid_file"
+    error "节点启动失败：${unit}；最近日志如下："
+    tail -n 30 "$log_file" 2>/dev/null || true
+    return 1
+}
+
+container_stop_unit() {
+    local unit="$1" pid_file pid i
+    pid_file="$(container_pid_file "$unit")"
+    [[ -s "$pid_file" ]] || { rm -f "$pid_file"; return 0; }
+    pid="$(cat "$pid_file" 2>/dev/null || true)"
+    if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null || true
+        for ((i=0; i<30; i++)); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.2
+        done
+        kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+    fi
+    rm -f "$pid_file"
+}
+
+container_start_traffic_monitor() {
+    local pid_file log_file pid
+    pid_file="$(container_pid_file "$TRAFFIC_SERVICE")"
+    log_file="$(container_log_file "$TRAFFIC_SERVICE")"
+    if container_service_active "$TRAFFIC_SERVICE"; then return 0; fi
+    [[ -f "$SCRIPT_PATH" ]] || { error "流量监控无法启动：脚本文件不存在。"; return 1; }
+    mkdir -p "$PID_DIR" "$LOG_DIR"
+    nohup /bin/bash "$SCRIPT_PATH" --traffic-monitor >>"$log_file" 2>&1 </dev/null &
+    pid=$!
+    printf '%s\n' "$pid" > "$pid_file"
+    chmod 600 "$pid_file"
+    sleep 1
+    if kill -0 "$pid" 2>/dev/null; then return 0; fi
+    rm -f "$pid_file"
+    error "流量监控进程启动失败，请检查：${log_file}"
+    return 1
+}
+
+# 在容器中模拟脚本实际使用到的 systemctl 子命令；有 systemd 时完全调用系统原生命令。
+systemctl() {
+    if [[ "$HAS_SYSTEMD" == yes ]]; then command systemctl "$@"; return $?; fi
+    local action="${1:-}" unit="${2:-}" pid_file pid node_dir
+    case "$action" in
+        daemon-reload|reset-failed) return 0 ;;
+        is-active)
+            [[ "${2:-}" == --quiet ]] && unit="${3:-}" || unit="${2:-}"
+            container_service_active "$unit"
+            ;;
+        is-enabled)
+            [[ "${2:-}" == --quiet ]] && unit="${3:-}" || unit="${2:-}"
+            [[ -f "${ENABLED_DIR}/${unit}" ]]
+            ;;
+        enable)
+            [[ "${2:-}" == --now ]] && unit="${3:-}" || unit="${2:-}"
+            mkdir -p "$ENABLED_DIR"
+            : > "${ENABLED_DIR}/${unit}"
+            if [[ "${2:-}" == --now ]]; then
+                if [[ "$unit" == "$TRAFFIC_SERVICE" ]]; then container_start_traffic_monitor; else container_start_node "$unit"; fi
+            fi
+            ;;
+        disable)
+            [[ "${2:-}" == --now ]] && unit="${3:-}" || unit="${2:-}"
+            rm -f "${ENABLED_DIR}/${unit}"
+            if [[ "${2:-}" == --now ]]; then container_stop_unit "$unit"; fi
+            ;;
+        start)
+            unit="${2:-}"
+            if [[ "$unit" == "$TRAFFIC_SERVICE" ]]; then container_start_traffic_monitor; else container_start_node "$unit"; fi
+            ;;
+        stop) container_stop_unit "${2:-}" ;;
+        restart)
+            unit="${2:-}"
+            container_stop_unit "$unit"
+            if [[ "$unit" == "$TRAFFIC_SERVICE" ]]; then container_start_traffic_monitor; else container_start_node "$unit"; fi
+            ;;
+        show)
+            unit="${2:-}"; pid_file="$(container_pid_file "$unit")"; pid=0
+            if container_service_active "$unit"; then pid="$(cat "$pid_file")"; fi
+            if [[ " ${*:3} " == *" --value "* ]]; then printf '%s\n' "$pid"; else printf 'MainPID=%s\n' "$pid"; fi
+            ;;
+        list-unit-files)
+            local f name
+            for f in "$ENABLED_DIR"/*; do [[ -f "$f" ]] || continue; name="${f##*/}"; printf '%s enabled\n' "$name"; done
+            ;;
+        *) error "容器服务管理暂不支持 systemctl 子命令：${action}"; return 1 ;;
+    esac
+}
+
+journalctl() {
+    if [[ "$HAS_SYSTEMD" == yes ]]; then command journalctl "$@"; return $?; fi
+    local unit="" lines=50 follow=no arg
+    while (($#)); do
+        case "$1" in
+            -u) unit="${2:-}"; shift 2 ;;
+            -n) lines="${2:-50}"; shift 2 ;;
+            -f) follow=yes; shift ;;
+            --no-pager) shift ;;
+            *) shift ;;
+        esac
+    done
+    [[ -n "$unit" ]] || { error "未指定日志服务名称。"; return 1; }
+    local logfile
+    logfile="$(container_log_file "$unit")"
+    touch "$logfile"
+    if [[ "$follow" == yes ]]; then tail -n "$lines" -f "$logfile"; else tail -n "$lines" "$logfile"; fi
 }
 
 # -------------------------- 核心架构识别 --------------------------
@@ -271,6 +469,7 @@ create_self_signed_cert() {
 
 # -------------------------- systemd 节点模板 --------------------------
 write_systemd_template() {
+    [[ "$HAS_SYSTEMD" == yes ]] || return 0
     cat > "$SERVICE_FILE" <<EOF_SERVICE
 [Unit]
 Description=Hysteria 2 Node (%i)
@@ -1090,6 +1289,7 @@ traffic_monitor_loop() {
 }
 
 write_traffic_monitor_service() {
+    [[ "$HAS_SYSTEMD" == yes ]] || return 0
     local script_arg
     [[ -n "$SCRIPT_PATH" && -f "$SCRIPT_PATH" ]] || { error "无法定位脚本路径，不能配置流量监控服务。"; return 1; }
     script_arg="$(systemd_quote "$SCRIPT_PATH")"
@@ -1768,13 +1968,41 @@ uninstall_all() {
     echo "系统日志、Shell 历史、文件系统快照/日志和 VPS 平台记录不属于本脚本文件，仍可能保留。"
 }
 
+# 容器重启后，容器内进程会消失；根据上次保存的 enabled 标记恢复节点。
+# 这不是宿主机级 systemd 自启，容器必须先启动并运行本管理脚本才会恢复。
+restore_container_services() {
+    [[ "$HAS_SYSTEMD" == yes ]] && return 0
+    local d unit
+    info "正在恢复容器中已启用的节点服务..."
+    for d in "$NODES_DIR"/node-*; do
+        [[ -d "$d" && -s "$d/config.yaml" ]] || continue
+        unit="${SERVICE_PREFIX}${d##*/}.service"
+        [[ -f "${ENABLED_DIR}/${unit}" ]] || continue
+        if [[ "$(read_node_value "$d/traffic_blocked" no)" == yes ]] || node_limit_is_reached "$d"; then
+            warn "节点 ${d##*/} 处于流量限制状态，跳过自动恢复。"
+            continue
+        fi
+        container_start_node "$unit" || warn "节点 ${d##*/} 恢复失败，请查看日志。"
+    done
+    if compgen -G "${NODES_DIR}/node-*/traffic_enabled" >/dev/null; then
+        local has_traffic=no
+        for d in "$NODES_DIR"/node-*; do
+            [[ -d "$d" && "$(read_node_value "$d/traffic_enabled" no)" == yes ]] && has_traffic=yes
+        done
+        if [[ "$has_traffic" == yes && -f "${ENABLED_DIR}/${TRAFFIC_SERVICE}" ]]; then
+            container_start_traffic_monitor || warn "流量监控恢复失败。"
+        fi
+    fi
+}
+
 # -------------------------- 初始化 --------------------------
 initialize() {
     require_root
-    require_systemd
-    install_missing_commands
+    info "正在执行启动前环境与依赖预检..."
+    install_missing_commands || exit 1
+    detect_service_manager
     mkdir -p "${HY2_HOME}/bin" "$NODES_DIR" "$CERT_DIR" "$DATA_DIR" \
-        "${HY2_HOME}/scripts" "$SYSTEMD_DIR" "$BACKUP_DIR"
+        "${HY2_HOME}/scripts" "$SYSTEMD_DIR" "$BACKUP_DIR" "$PID_DIR" "$ENABLED_DIR" "$LOG_DIR"
     chmod 700 "$HY2_HOME" "$DATA_DIR" "$BACKUP_DIR"
     ensure_persistent_script || exit 1
     if [[ ! -x "$HY2_BIN" ]]; then install_or_update_core; fi
@@ -1785,6 +2013,7 @@ initialize() {
     install_shortcut
     migrate_existing_nodes_traffic
     refresh_traffic_monitor
+    restore_container_services
 }
 
 # -------------------------- 主菜单 --------------------------
@@ -1840,6 +2069,8 @@ main() {
 
 # systemd 流量监控进程通过参数调用同一脚本，避免额外安装 Python/jq。
 if [[ "${1:-}" == "--traffic-monitor" ]]; then
+    detect_service_manager
+    mkdir -p "$PID_DIR" "$ENABLED_DIR" "$LOG_DIR"
     traffic_monitor_loop
     exit 0
 fi
