@@ -156,12 +156,12 @@ printf 'proxy\ttcp\ttls\tudp_associate_dns\tudp_error\ttcp_exit_ip\tdelay_ms\tst
 check_one() {
   local proxy="$1" host port start end delay tcp=FAIL tls=NA udp=FAIL udp_error="-" exit_ip="-"
   if [[ "$proxy" != *:* ]]; then
-    printf '%s\tFAIL\tFAIL\t-\t0\tINVALID\n' "$proxy" >> "$RESULT_JSON.tsv"
+    printf '%s\tFAIL\tNA\tFAIL\tINVALID proxy format\t-\t0\tINVALID\n' "$proxy" >> "$RESULT_JSON.tsv"
     return
   fi
   host="${proxy%:*}"; port="${proxy##*:}"
   [[ "$port" =~ ^[0-9]+$ ]] || {
-    printf '%s\tFAIL\tFAIL\t-\t0\tINVALID\n' "$proxy" >> "$RESULT_JSON.tsv"; return;
+    printf '%s\tFAIL\tNA\tFAIL\tInvalid proxy port\t-\t0\tINVALID\n' "$proxy" >> "$RESULT_JSON.tsv"; return;
   }
   start=$(date +%s%3N)
 
@@ -222,11 +222,12 @@ jq -Rn '
 
 tcp_count=$(jq '[.[] | select(.tcp=="OK")] | length' "$RESULT_JSON")
 udp_count=$(jq '[.[] | select(.udp_associate_dns=="OK")] | length' "$RESULT_JSON")
-valid_count=$(jq '[.[] | select(.status=="TCP_UDP_OK")] | length' "$RESULT_JSON")
+valid_count=$(jq '[.[] | select(.udp_associate_dns=="OK" and .tcp=="OK")] | length' "$RESULT_JSON")
+tls_unverified_count=$(jq '[.[] | select(.tls=="UNVERIFIED")] | length' "$RESULT_JSON")
 
 printf '\n========== 检测完成 ==========\n'
-printf '代理总数：%s\nTCP 可用：%s\nUDP DNS 可用：%s\nTCP+UDP 初筛通过：%s\n' \
-  "${#proxies[@]}" "$tcp_count" "$udp_count" "$valid_count"
+printf '代理总数：%s\nTCP 可用：%s\nTLS 证书不可信：%s\nUDP DNS 可用：%s\nTCP+UDP 初筛通过：%s\n' \
+  "${#proxies[@]}" "$tcp_count" "$tls_unverified_count" "$udp_count" "$valid_count"
 printf '详细 JSON：%s\n' "$RESULT_JSON"
 printf '可用代理列表：%s\n' "$VALID_TXT"
 printf '\n注意：通过 UDP DNS 测试仅表示该代理能转发这次 IPv4 DNS UDP 请求，不等于已证明所有 UDP 应用流量或 HY2 全流量均兼容。\n'
