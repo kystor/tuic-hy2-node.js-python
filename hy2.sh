@@ -165,6 +165,35 @@ container_service_active() {
     return 1
 }
 
+# 容器模式下用 setsid 脱离终端会话拉起进程。
+# Web 终端/探针关闭时会按 shell 的 SID 清理同会话进程（先 SIGHUP 后 SIGKILL），
+# 只用 nohup/disown 仍在同一 SID，关终端仍会被杀；setsid 换新会话才能存活。
+# 包装 shell 先把自身 PID 写入 PID 文件再 exec，setsid 无论是否 fork，
+# PID 文件记录的都是最终进程。无 setsid 时回退到 nohup，避免最小容器装不上。
+container_launch_detached() {
+    local pid_file="$1" log_file="$2" bash_bin="${BASH:-/bin/bash}" i
+    shift 2
+    rm -f "$pid_file"
+    if command -v setsid >/dev/null 2>&1; then
+        setsid nohup "$bash_bin" -c '
+            umask 077
+            pid_file="$1"; shift
+            printf "%s\n" "$$" > "$pid_file"
+            exec "$@"
+        ' _ "$pid_file" "$@" >>"$log_file" 2>&1 </dev/null &
+    else
+        nohup "$@" >>"$log_file" 2>&1 </dev/null &
+        printf '%s\n' "$!" > "$pid_file"
+        chmod 600 "$pid_file"
+    fi
+    # 等待包装进程写好 PID 文件（最多约 2 秒），再由调用方检查进程存活。
+    for ((i=0; i<20; i++)); do
+        [[ -s "$pid_file" ]] && break
+        sleep 0.1
+    done
+    [[ -s "$pid_file" ]]
+}
+
 container_start_node() {
     local unit="$1" node_dir pid_file log_file pid
     node_dir="$(unit_to_node_dir "$unit")" || { error "无法识别节点服务：${unit}"; return 1; }
@@ -174,10 +203,11 @@ container_start_node() {
     mkdir -p "$PID_DIR" "$LOG_DIR"
     pid_file="$(container_pid_file "$unit")"
     log_file="$(container_log_file "$unit")"
-    nohup "$HY2_BIN" server --config "$node_dir/config.yaml" >>"$log_file" 2>&1 </dev/null &
-    pid=$!
-    printf '%s\n' "$pid" > "$pid_file"
-    chmod 600 "$pid_file"
+    if ! container_launch_detached "$pid_file" "$log_file" "$HY2_BIN" server --config "$node_dir/config.yaml"; then
+        error "节点启动失败：${unit}；无法创建后台进程。"
+        return 1
+    fi
+    pid="$(cat "$pid_file")"
     sleep 1
     if kill -0 "$pid" 2>/dev/null; then return 0; fi
     rm -f "$pid_file"
@@ -209,10 +239,11 @@ container_start_traffic_monitor() {
     if container_service_active "$TRAFFIC_SERVICE"; then return 0; fi
     [[ -f "$SCRIPT_PATH" ]] || { error "流量监控无法启动：脚本文件不存在。"; return 1; }
     mkdir -p "$PID_DIR" "$LOG_DIR"
-    nohup /bin/bash "$SCRIPT_PATH" --traffic-monitor >>"$log_file" 2>&1 </dev/null &
-    pid=$!
-    printf '%s\n' "$pid" > "$pid_file"
-    chmod 600 "$pid_file"
+    if ! container_launch_detached "$pid_file" "$log_file" /bin/bash "$SCRIPT_PATH" --traffic-monitor; then
+        error "流量监控进程启动失败，请检查：${log_file}"
+        return 1
+    fi
+    pid="$(cat "$pid_file")"
     sleep 1
     if kill -0 "$pid" 2>/dev/null; then return 0; fi
     rm -f "$pid_file"
