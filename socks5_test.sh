@@ -191,7 +191,7 @@ done
 # 生成标准 JSON，保留字段便于后续 HY2 脚本读取
 jq -Rn '
   [inputs | split("\t") |
-   select(length == 6) |
+   select(length == 6 and .[0] != "proxy") |
    {proxy:.[0], tcp:.[1], udp_associate_dns:.[2],
     tcp_exit_ip:.[3], delay_ms:(.[4]|tonumber), status:.[5]}]
 ' < "$RESULT_JSON.tsv" > "$RESULT_JSON"
