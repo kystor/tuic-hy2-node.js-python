@@ -7,9 +7,15 @@ API_URL="https://proxy.scdn.io/api/get_proxy.php"
 COUNT="${1:-20}"
 TIMEOUT=6
 WORKERS=1 # 顺序检测，避免低 PID 限额 VPS fork 爆满
-OUT_DIR="${PWD}"
-RESULT_JSON="${OUT_DIR}/socks5_results.json"
-VALID_TXT="${OUT_DIR}/socks5_udp_valid.txt"
+OUT_DIR="${PWD%/}"
+[[ -n "$OUT_DIR" ]] || OUT_DIR="/"
+if [[ "$OUT_DIR" == "/" ]]; then
+  RESULT_JSON="/socks5_results.json"
+  VALID_TXT="/socks5_udp_valid.txt"
+else
+  RESULT_JSON="${OUT_DIR}/socks5_results.json"
+  VALID_TXT="${OUT_DIR}/socks5_udp_valid.txt"
+fi
 
 red(){ printf '\033[31m%s\033[0m\n' "$*"; }
 green(){ printf '\033[32m%s\033[0m\n' "$*"; }
@@ -144,11 +150,11 @@ fi
 mapfile -t proxies < <(printf '%s' "$api_json" | jq -r '.data.proxies[]?')
 if (( ${#proxies[@]} == 0 )); then red "API 没有返回代理"; exit 1; fi
 info "获取到 ${#proxies[@]} 个代理，开始检测（顺序检测，不启动并发子任务）"
-printf 'proxy\ttcp\tudp_associate_dns\ttcp_exit_ip\tdelay_ms\tstatus\n' > "$RESULT_JSON.tsv"
+printf 'proxy\ttcp\ttls\tudp_associate_dns\tudp_error\ttcp_exit_ip\tdelay_ms\tstatus\n' > "$RESULT_JSON.tsv"
 : > "$VALID_TXT"
 
 check_one() {
-  local proxy="$1" host port start end delay tcp=FAIL udp=FAIL exit_ip="-"
+  local proxy="$1" host port start end delay tcp=FAIL tls=NA udp=FAIL udp_error="-" exit_ip="-"
   if [[ "$proxy" != *:* ]]; then
     printf '%s\tFAIL\tFAIL\t-\t0\tINVALID\n' "$proxy" >> "$RESULT_JSON.tsv"
     return
@@ -159,28 +165,46 @@ check_one() {
   }
   start=$(date +%s%3N)
 
-  # curl 的 SOCKS5 CONNECT 测试只验证 TCP 代理能力
+  # 先严格验证 TLS；成功代表 TCP/HTTPS 可用且证书可信。
   if curl -fsS --socks5-hostname "${host}:${port}" \
       --connect-timeout "$TIMEOUT" --max-time "$((TIMEOUT+2))" \
       https://api.ipify.org -o "$tmpdir/ip.$BASHPID" 2>/dev/null; then
     tcp=OK
+    tls=VERIFIED
     exit_ip=$(tr -d '\r\n' < "$tmpdir/ip.$BASHPID")
+  else
+    # 仅作连通性回退：跳过证书验证，不代表 HTTPS 安全可信。
+    if curl -kfsS --socks5-hostname "${host}:${port}" \
+        --connect-timeout "$TIMEOUT" --max-time "$((TIMEOUT+2))" \
+        https://api.ipify.org -o "$tmpdir/ip.$BASHPID" 2>/dev/null; then
+      tcp=OK
+      tls=UNVERIFIED
+      exit_ip=$(tr -d '\r\n' < "$tmpdir/ip.$BASHPID")
+    fi
   fi
 
-  # 真实 UDP DNS 测试；Perl 只作为本脚本内嵌的二进制协议处理器，不需要 Python
+  # 真实 UDP DNS 测试，并保存失败原因供排查。
   if timeout "$((TIMEOUT+3))" perl "$tmpdir/udp_test.pl" "$host" "$port" "$TIMEOUT" \
-      >/dev/null 2>&1; then
+      >"$tmpdir/udp.out.$BASHPID" 2>"$tmpdir/udp.err.$BASHPID"; then
     udp=OK
+  else
+    udp_error=$(tr '\n' ' ' < "$tmpdir/udp.err.$BASHPID" | cut -c1-120)
+    [[ -n "$udp_error" ]] || udp_error="UDP test failed (timeout or no diagnostic)"
   fi
 
   end=$(date +%s%3N); delay=$((end-start))
   local status=NO
   if [[ "$tcp" == OK && "$udp" == OK ]]; then
-    status=TCP_UDP_OK
+    if [[ "$tls" == VERIFIED ]]; then status=TCP_UDP_OK
+    else status=TCP_UDP_OK_TLS_UNVERIFIED; fi
     printf '%s\n' "$proxy" >> "$VALID_TXT"
+  elif [[ "$tcp" == OK ]]; then
+    if [[ "$tls" == VERIFIED ]]; then status=TCP_OK_UDP_FAIL
+    else status=TCP_OK_TLS_UNVERIFIED_UDP_FAIL; fi
   fi
-  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$proxy" "$tcp" "$udp" "$exit_ip" "$delay" "$status" >> "$RESULT_JSON.tsv"
-  printf '%-22s TCP:%-4s UDP/DNS:%-4s TCP出口:%-16s %sms %s\n' "$proxy" "$tcp" "$udp" "$exit_ip" "$delay" "$status"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$proxy" "$tcp" "$tls" "$udp" "$udp_error" "$exit_ip" "$delay" "$status" >> "$RESULT_JSON.tsv"
+  printf '%-22s TCP:%-4s TLS:%-10s UDP/DNS:%-4s 出口:%-16s %sms %s\n' "$proxy" "$tcp" "$tls" "$udp" "$exit_ip" "$delay" "$status"
+  if [[ "$udp" != OK ]]; then printf '  UDP失败原因：%s\n' "$udp_error"; fi
 }
 
 # 顺序检测：低配/NAT/LXC VPS 常有较低 PID 限额，避免 xargs + 多层子进程耗尽进程数
@@ -191,9 +215,9 @@ done
 # 生成标准 JSON，保留字段便于后续 HY2 脚本读取
 jq -Rn '
   [inputs | split("\t") |
-   select(length == 6 and .[0] != "proxy") |
-   {proxy:.[0], tcp:.[1], udp_associate_dns:.[2],
-    tcp_exit_ip:.[3], delay_ms:(.[4]|tonumber), status:.[5]}]
+   select(length == 8 and .[0] != "proxy") |
+   {proxy:.[0], tcp:.[1], tls:.[2], udp_associate_dns:.[3],
+    udp_error:.[4], tcp_exit_ip:.[5], delay_ms:(.[6]|tonumber), status:.[7]}]
 ' < "$RESULT_JSON.tsv" > "$RESULT_JSON"
 
 tcp_count=$(jq '[.[] | select(.tcp=="OK")] | length' "$RESULT_JSON")
