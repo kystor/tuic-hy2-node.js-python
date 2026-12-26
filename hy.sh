@@ -493,6 +493,34 @@ uninstall_files() {
     echo "✅ 卸载完成。"
 }
 
+# 用 setsid 脱离终端会话拉起进程。
+# Web 终端/探针关闭时会按 shell 的 SID 清理同会话进程（先 SIGHUP 后 SIGKILL），
+# 只用 nohup/disown 仍在同一 SID，关终端仍会被杀；setsid 换新会话才能存活。
+# 包装 shell 先把自身 PID 写入 PID 文件再 exec，setsid 无论是否 fork，
+# PID 文件记录的都是最终进程。无 setsid 时回退到 nohup，避免最小容器装不上。
+launch_detached() {
+    local pid_file="$1" log_file="$2" bash_bin="${BASH:-/bin/bash}" i
+    shift 2
+    rm -f -- "$pid_file"
+    if command -v setsid >/dev/null 2>&1; then
+        setsid nohup "$bash_bin" -c '
+            umask 077
+            pid_file="$1"; shift
+            printf "%s\n" "$$" > "$pid_file"
+            exec "$@"
+        ' _ "$pid_file" "$@" >>"$log_file" 2>&1 </dev/null &
+    else
+        nohup "$@" >>"$log_file" 2>&1 </dev/null &
+        printf '%s\n' "$!" > "$pid_file"
+    fi
+    # 等待包装进程写好 PID 文件（最多约 2 秒），再由调用方检查进程存活。
+    for ((i=0; i<20; i++)); do
+        [ -s "$pid_file" ] && break
+        sleep 0.1
+    done
+    [ -s "$pid_file" ]
+}
+
 start_hysteria() {
     if [ -f "$PID_FILE" ]; then
         local old_pid
@@ -506,8 +534,11 @@ start_hysteria() {
     fi
 
     echo "🚀 正在后台启动 Hysteria2..."
-    nohup "$BIN_PATH" server -c server.yaml >"$LOG_FILE" 2>&1 &
-    echo $! > "$PID_FILE"
+    : > "$LOG_FILE"
+    if ! launch_detached "$PID_FILE" "$LOG_FILE" "$BIN_PATH" server -c server.yaml; then
+        echo "❌ Hysteria2 启动失败，无法创建后台进程，请检查日志: $(pwd)/${LOG_FILE}"
+        exit 1
+    fi
     sleep 1
 
     if kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
