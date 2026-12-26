@@ -155,6 +155,11 @@ printf 'proxy\ttcp\ttls\tudp_associate_dns\tudp_error\ttcp_exit_ip\tdelay_ms\tst
 
 check_one() {
   local proxy="$1" host port start end delay tcp=FAIL tls=NA udp=FAIL udp_error="-" exit_ip="-"
+  # 先在当前 shell 固定临时文件名；不要在 $(...) 内重新展开 BASHPID，
+  # 因为命令替换会启动子 shell，BASHPID 会变成另一个 PID。
+  local ip_file="$tmpdir/ip.$BASHPID"
+  local udp_out="$tmpdir/udp.out.$BASHPID"
+  local udp_err="$tmpdir/udp.err.$BASHPID"
   if [[ "$proxy" != *:* ]]; then
     printf '%s\tFAIL\tNA\tFAIL\tINVALID proxy format\t-\t0\tINVALID\n' "$proxy" >> "$RESULT_JSON.tsv"
     return
@@ -168,27 +173,27 @@ check_one() {
   # 先严格验证 TLS；成功代表 TCP/HTTPS 可用且证书可信。
   if curl -fsS --socks5-hostname "${host}:${port}" \
       --connect-timeout "$TIMEOUT" --max-time "$((TIMEOUT+2))" \
-      https://api.ipify.org -o "$tmpdir/ip.$BASHPID" 2>/dev/null; then
+      https://api.ipify.org -o "$ip_file" 2>/dev/null; then
     tcp=OK
     tls=VERIFIED
-    exit_ip=$(tr -d '\r\n' < "$tmpdir/ip.$BASHPID")
+    exit_ip=$(tr -d '\r\n' < "$ip_file")
   else
     # 仅作连通性回退：跳过证书验证，不代表 HTTPS 安全可信。
     if curl -kfsS --socks5-hostname "${host}:${port}" \
         --connect-timeout "$TIMEOUT" --max-time "$((TIMEOUT+2))" \
-        https://api.ipify.org -o "$tmpdir/ip.$BASHPID" 2>/dev/null; then
+        https://api.ipify.org -o "$ip_file" 2>/dev/null; then
       tcp=OK
       tls=UNVERIFIED
-      exit_ip=$(tr -d '\r\n' < "$tmpdir/ip.$BASHPID")
+      exit_ip=$(tr -d '\r\n' < "$ip_file")
     fi
   fi
 
   # 真实 UDP DNS 测试，并保存失败原因供排查。
   if timeout "$((TIMEOUT+3))" perl "$tmpdir/udp_test.pl" "$host" "$port" "$TIMEOUT" \
-      >"$tmpdir/udp.out.$BASHPID" 2>"$tmpdir/udp.err.$BASHPID"; then
+      >"$udp_out" 2>"$udp_err"; then
     udp=OK
   else
-    udp_error=$(tr '\n' ' ' < "$tmpdir/udp.err.$BASHPID" | cut -c1-120)
+    udp_error=$(tr '\n' ' ' < "$udp_err" | cut -c1-120)
     [[ -n "$udp_error" ]] || udp_error="UDP test failed (timeout or no diagnostic)"
   fi
 
