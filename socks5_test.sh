@@ -61,7 +61,8 @@ $tcp->autoflush(1);
 # SOCKS5 greeting：仅协商无认证方式（0x00）
 syswrite($tcp, pack('C*', 5, 1, 0)) == 3 or die "greeting write failed";
 my $g = readn($tcp, 2);
-my ($gver, $gmethod) = unpack('C2', $g);\n$gver == 5 && $gmethod == 0 or die "proxy does not accept no-auth";
+my ($gver, $gmethod) = unpack('C2', $g);
+$gver == 5 && $gmethod == 0 or die "proxy does not accept no-auth";
 
 # UDP ASSOCIATE，客户端地址/端口未知时按 RFC 1928 使用 0.0.0.0:0
 my $req = pack('C*', 5, 3, 0, 1) . pack('C4', 0,0,0,0) . pack('n', 0);
@@ -142,7 +143,7 @@ fi
 
 mapfile -t proxies < <(printf '%s' "$api_json" | jq -r '.data.proxies[]?')
 if (( ${#proxies[@]} == 0 )); then red "API 没有返回代理"; exit 1; fi
-info "获取到 ${#proxies[@]} 个代理，开始检测（最多并发 $WORKERS 个）"
+info "获取到 ${#proxies[@]} 个代理，开始检测（顺序检测，不启动并发子任务）"
 printf 'proxy\ttcp\tudp_associate_dns\ttcp_exit_ip\tdelay_ms\tstatus\n' > "$RESULT_JSON.tsv"
 : > "$VALID_TXT"
 
