@@ -6,7 +6,7 @@ set -Eeuo pipefail
 API_URL="https://proxy.scdn.io/api/get_proxy.php"
 COUNT="${1:-20}"
 TIMEOUT=6
-WORKERS=8
+WORKERS=1 # 顺序检测，避免低 PID 限额 VPS fork 爆满
 OUT_DIR="${PWD}"
 RESULT_JSON="${OUT_DIR}/socks5_results.json"
 VALID_TXT="${OUT_DIR}/socks5_udp_valid.txt"
@@ -182,10 +182,10 @@ check_one() {
   printf '%-22s TCP:%-4s UDP/DNS:%-4s TCP出口:%-16s %sms %s\n' "$proxy" "$tcp" "$udp" "$exit_ip" "$delay" "$status"
 }
 
-export -f check_one
-export TIMEOUT tmpdir RESULT_JSON VALID_TXT
-# 用 xargs 控制并发；每个代理单独执行 Bash 子进程
-printf '%s\n' "${proxies[@]}" | xargs -r -P "$WORKERS" -I '{}' bash -c 'check_one "$@"' _ '{}'
+# 顺序检测：低配/NAT/LXC VPS 常有较低 PID 限额，避免 xargs + 多层子进程耗尽进程数
+for proxy in "${proxies[@]}"; do
+  check_one "$proxy"
+done
 
 # 生成标准 JSON，保留字段便于后续 HY2 脚本读取
 jq -Rn '
