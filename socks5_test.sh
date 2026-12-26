@@ -61,7 +61,7 @@ $tcp->autoflush(1);
 # SOCKS5 greeting：仅协商无认证方式（0x00）
 syswrite($tcp, pack('C*', 5, 1, 0)) == 3 or die "greeting write failed";
 my $g = readn($tcp, 2);
-unpack('C*', $g) eq '5 0' or die "proxy does not accept no-auth";
+my ($gver, $gmethod) = unpack('C2', $g);\n$gver == 5 && $gmethod == 0 or die "proxy does not accept no-auth";
 
 # UDP ASSOCIATE，客户端地址/端口未知时按 RFC 1928 使用 0.0.0.0:0
 my $req = pack('C*', 5, 3, 0, 1) . pack('C4', 0,0,0,0) . pack('n', 0);
