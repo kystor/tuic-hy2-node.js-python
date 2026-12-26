@@ -65,14 +65,18 @@ my $tcp = IO::Socket::INET->new(
 $tcp->autoflush(1);
 
 # SOCKS5 greeting：仅协商无认证方式（0x00）
-syswrite($tcp, pack('C*', 5, 1, 0)) == 3 or die "greeting write failed";
+my $greet_written = syswrite($tcp, pack('C*', 5, 1, 0));
+defined($greet_written) && $greet_written == 3
+    or die "greeting write failed: " . ($! || "short write");
 my $g = readn($tcp, 2);
 my ($gver, $gmethod) = unpack('C2', $g);
 $gver == 5 && $gmethod == 0 or die "proxy does not accept no-auth";
 
 # UDP ASSOCIATE，客户端地址/端口未知时按 RFC 1928 使用 0.0.0.0:0
 my $req = pack('C*', 5, 3, 0, 1) . pack('C4', 0,0,0,0) . pack('n', 0);
-syswrite($tcp, $req) == length($req) or die "UDP ASSOCIATE write failed";
+my $req_written = syswrite($tcp, $req);
+defined($req_written) && $req_written == length($req)
+    or die "UDP ASSOCIATE write failed: " . ($! || "short write");
 my ($ver,$rep,$rsv,$atyp) = unpack('C4', readn($tcp,4));
 $ver == 5 && $rep == 0 or die "UDP ASSOCIATE rejected (REP=$rep)";
 
@@ -102,7 +106,9 @@ my $dns = pack('nnnnnn', $id, 0x0100, 1, 0, 0, 0)
 my $udp_frame = pack('C*', 0,0,0,1) . inet_aton('1.1.1.1') . pack('n',53) . $dns;
 
 my $dest = sockaddr_in($relay_port, $relay_ip);
-send($udp, $udp_frame, 0, $dest) == length($udp_frame) or die "UDP send failed";
+my $sent = send($udp, $udp_frame, 0, $dest);
+defined($sent) or die "UDP send failed: $! (relay=$relay:$relay_port)";
+$sent == length($udp_frame) or die "UDP short send: $sent/" . length($udp_frame) . " (relay=$relay:$relay_port)";
 
 my $rin = '';
 vec($rin, fileno($udp), 1) = 1;
